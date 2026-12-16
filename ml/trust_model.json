@@ -1,0 +1,115 @@
+{
+  "features": [
+    "z",
+    "absRes",
+    "inRange",
+    "wallDist",
+    "streak",
+    "jump",
+    "others",
+    "moved",
+    "shortAbs",
+    "shortStreak"
+  ],
+  "descriptions": {
+    "z": "signed disagreement with the estimate, in units of expected sensor noise",
+    "absRes": "size of the disagreement in inches (capped at 24)",
+    "inRange": "1 if the wall should be within sensor range from the estimate",
+    "wallDist": "expected distance to the wall",
+    "streak": "how many updates in a row this sensor has disagreed",
+    "jump": "how much the disagreement changed since this sensor's last reading",
+    "others": "fraction of the OTHER sensors disagreeing right now",
+    "moved": "distance the robot moved since the last update",
+    "shortAbs": "disagreement size, only when the reading is shorter than the wall",
+    "shortStreak": "disagreement streak, only when the reading is shorter than the wall"
+  },
+  "weights": [
+    -1.0263757571256305,
+    -17.147469528732362,
+    0.3578648702958048,
+    -1.972625664648685,
+    7.094457552991277,
+    1.17826252675168,
+    -0.14777394864310153,
+    -0.6415139328804192,
+    28.01056582156378,
+    -8.720670378322408
+  ],
+  "bias": -3.9154362583991666,
+  "standardized_weights": [
+    -0.38217352273716987,
+    -6.306785402769432,
+    0.11699244890760836,
+    -0.37661406099139244,
+    1.8731206274128813,
+    0.36374910614897393,
+    -0.051651326440127106,
+    -0.10916062581738219,
+    10.538697684760452,
+    -2.296490214012173
+  ],
+  "trained_on": [
+    "ml/data/round1.csv",
+    "ml/data/round2.csv"
+  ],
+  "readings": 865319,
+  "drives": 400,
+  "validation": {
+    "logistic": {
+      "log_loss": 0.06003079488015851,
+      "auc": 0.9935929138247123,
+      "accuracy": 0.9836916276800322,
+      "brier": 0.013613076830689472
+    },
+    "baseline_average": {
+      "log_loss": 0.5004000668081913,
+      "auc": 0.5,
+      "accuracy": 0.80024109526133,
+      "brier": 0.15996417544272118
+    },
+    "gradient_boosting (reference)": {
+      "log_loss": 0.04311326771472635,
+      "auc": 0.9954351905890566,
+      "accuracy": 0.9881691111047329,
+      "brier": 0.009819146718927673
+    },
+    "small_neural_net (reference)": {
+      "log_loss": 0.04425937202494694,
+      "auc": 0.9950007421829385,
+      "accuracy": 0.9877672856691828,
+      "brier": 0.010112821063377152
+    }
+  },
+  "calibration": [
+    {
+      "bin": "0.0-0.2",
+      "n": 139131,
+      "predicted": 0.012109571854638297,
+      "actual": 0.009832460055631024
+    },
+    {
+      "bin": "0.2-0.4",
+      "n": 1365,
+      "predicted": 0.2906131398941109,
+      "actual": 0.38534798534798537
+    },
+    {
+      "bin": "0.4-0.6",
+      "n": 900,
+      "predicted": 0.5007974014914246,
+      "actual": 0.7133333333333334
+    },
+    {
+      "bin": "0.6-0.8",
+      "n": 1115,
+      "predicted": 0.7064542733755186,
+      "actual": 0.8905829596412556
+    },
+    {
+      "bin": "0.8-1.0",
+      "n": 31694,
+      "predicted": 0.9875190428047835,
+      "actual": 0.9866220735785953
+    }
+  ]
+}

@@ -6,6 +6,15 @@
 "use strict";
 const loc = (() => {
   const kPi = 3.14159265358979323846;
+  // Trained trust-model weights (trust_model.js). Inlined before this script in the
+  // browser; loaded with require() in Node.
+  const TRUST = (typeof TRUST_MODEL !== "undefined") ? TRUST_MODEL : require("./trust_model.js");
+  // trust::junkProbability() from trust_model.hpp
+  function junkProbability(x) {
+    let z = TRUST.bias;
+    for (let i = 0; i < TRUST.numFeatures; i++) z += TRUST.weights[i] * x[i];
+    return 1.0 / (1.0 + Math.exp(-z));
+  }
 
   // ---------- std::mt19937 (exact) ----------
   class MT19937 {
@@ -95,6 +104,7 @@ const loc = (() => {
     sensorSigmaFrac: 0.05, sensorSigmaMin: 0.6, outlierProb: 0.10,
     resampleJitter: 0.1, resampleRatio: 0.5,
     recoveryResidual: 3.0, recoveryMaxResidual: 12.0, recoveryCount: 4, recoveryCountShort: 6, recoveryFrac: 0.5, recoverySpread: 8.0,
+    useLearnedTrust: false, trustMin: 0.02, trustMax: 0.98, learnedGenuineBelow: 0.3, learnedRecoveryCount: 3,
   });
   // NOTE: Math.sin/cos/exp/log can differ from C++'s math library in the LAST binary digit
   // (~1e-16 relative). The C++ itself also differs between your laptop (glibc) and the
@@ -106,6 +116,12 @@ const loc = (() => {
       this.cfg = { ...cfg }; this.sensors = sensors.map(s => ({ ...s }));
       this.longCnt = new Array(this.sensors.length).fill(0);
       this.shortCnt = new Array(this.sensors.length).fill(0);
+      this.streak = new Array(this.sensors.length).fill(0);
+      this.learnedCnt = new Array(this.sensors.length).fill(0);
+      this.prevRes = new Array(this.sensors.length).fill(0);
+      this.lastJunkProb = new Array(this.sensors.length).fill(-1);
+      this.moved = 0;
+      this.lastFeatures = [];   // (sim-only) features of the last update's readings, for building datasets
       this.particles = []; this.geo = []; this.rng = new MT19937(seed);
       this.estX = 0; this.estY = 0;
       this.lastRecover = false;  // (sim-only instrumentation, not in C++)
@@ -120,9 +136,12 @@ const loc = (() => {
       }
       this.computeEstimate();
       this.longCnt.fill(0); this.shortCnt.fill(0);
+      this.streak.fill(0); this.learnedCnt.fill(0); this.prevRes.fill(0); this.lastJunkProb.fill(-1);
+      this.moved = 0;
     }
     predict(dx, dy) {
       const dist = hypot(dx, dy);
+      this.moved += dist;
       if (dist < 1e-4) return;
       const n = new Normal(0.0, this.cfg.transNoiseFrac * dist + this.cfg.transNoiseMin);
       for (const p of this.particles) {
@@ -144,11 +163,39 @@ const loc = (() => {
       }
       if (this.geo.length === 0) return false;
 
+      // Per-reading evidence at the current estimate
+      let nDisagree = 0;
+      for (const g of this.geo) {
+        g.expected = this.raycast(this.estX + g.ox, this.estY + g.oy, g.c, g.s);
+        g.res = g.meas - g.expected;
+        g.tol = Math.max(this.cfg.recoveryResidual, 3.0 * this.sigmaFor(g.expected));
+        g.disagree = Math.abs(g.res) > g.tol;
+        nDisagree += g.disagree ? 1 : 0;
+      }
+      // Trust model
+      const moved = Math.min(this.moved, 2.0) / 2.0;
+      this.moved = 0.0;
+      this.lastJunkProb.fill(-1);
+      this.lastFeatures = [];
+      for (const g of this.geo) {
+        this.streak[g.idx] = g.disagree ? this.streak[g.idx] + 1 : 0;
+        const others = this.geo.length > 1 ? (nDisagree - (g.disagree ? 1 : 0)) / (this.geo.length - 1) : 0.0;
+        const jump = Math.abs(g.res - this.prevRes[g.idx]);
+        this.prevRes[g.idx] = g.res;
+        const x = this.trustFeatures(g, this.streak[g.idx], jump, others, moved);
+        g.junkProb = junkProbability(x);
+        this.lastJunkProb[g.idx] = g.junkProb;
+        this.lastFeatures.push({ idx: g.idx, x, junkProb: g.junkProb });
+      }
+
       let recover = false;
       for (const g of this.geo) {
-        const expected = this.raycast(this.estX + g.ox, this.estY + g.oy, g.c, g.s);
-        const tol = Math.max(this.cfg.recoveryResidual, 3.0 * this.sigmaFor(expected));
-        const residual = Math.abs(g.meas - expected);
+        if (this.cfg.useLearnedTrust) {
+          this.learnedCnt[g.idx] = (g.disagree && g.junkProb < this.cfg.learnedGenuineBelow) ? this.learnedCnt[g.idx] + 1 : 0;
+          if (this.learnedCnt[g.idx] >= this.cfg.learnedRecoveryCount) { recover = true; this.learnedCnt[g.idx] = 0; }
+          continue;
+        }
+        const expected = g.expected, tol = g.tol, residual = Math.abs(g.res);
         const plausible = expected <= this.cfg.maxRange && residual <= this.cfg.recoveryMaxResidual;
         if (residual <= tol) {
           this.longCnt[g.idx] = 0;
@@ -164,10 +211,13 @@ const loc = (() => {
         }
       }
 
+      for (const g of this.geo)
+        g.outlier = this.cfg.useLearnedTrust ? Math.min(Math.max(g.junkProb, this.cfg.trustMin), this.cfg.trustMax) : this.cfg.outlierProb;
+
       let sum = 0.0;
       for (const p of this.particles) {
         let like = 1.0;
-        for (const g of this.geo) like *= this.likelihood(g.meas, this.raycast(p.x + g.ox, p.y + g.oy, g.c, g.s));
+        for (const g of this.geo) like *= this.likelihood(g.meas, this.raycast(p.x + g.ox, p.y + g.oy, g.c, g.s), g.outlier);
         p.w *= like; p.scored = true; sum += p.w;
       }
       if (!(sum > 1e-300) || !Number.isFinite(sum)) {
@@ -208,11 +258,23 @@ const loc = (() => {
       return Math.max(0.0, t);
     }
     sigmaFor(expected) { return Math.max(this.cfg.sensorSigmaMin, this.cfg.sensorSigmaFrac * expected); }
-    likelihood(measured, expected) {
+    likelihood(measured, expected, outlier) {
       const sigma = this.sigmaFor(expected);
       const z = (measured - expected) / sigma;
       const gauss = Math.exp(-0.5 * z * z) / (sigma * Math.sqrt(2.0 * kPi));
-      return (1.0 - this.cfg.outlierProb) * gauss + this.cfg.outlierProb / this.cfg.maxRange;
+      return (1.0 - outlier) * gauss + outlier / this.cfg.maxRange;
+    }
+    // trustFeatures() from mcl.hpp
+    trustFeatures(g, streak, jump, others, moved) {
+      const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+      const z = clamp(g.res / this.sigmaFor(g.expected), -10.0, 10.0) / 10.0;
+      const absRes = Math.min(Math.abs(g.res), 24.0) / 24.0;
+      const inRange = g.expected <= this.cfg.maxRange ? 1.0 : 0.0;
+      const wallDist = Math.min(g.expected, 100.0) / 100.0;
+      const streakN = Math.min(streak, 10) / 10.0;
+      const jumpN = Math.min(jump, 24.0) / 24.0;
+      const shortFlag = g.res < 0 ? 1.0 : 0.0;
+      return [z, absRes, inRange, wallDist, streakN, jumpN, others, moved, shortFlag * absRes, shortFlag * streakN];
     }
     resample() {
       const N = this.particles.length, out = [];
@@ -240,6 +302,6 @@ const loc = (() => {
     }
     clamp(v) { return Math.min(Math.max(v, -this.cfg.fieldHalf), this.cfg.fieldHalf); }
   }
-  return { kPi, MT19937, Normal, canonical, uniformInt, odomStep, defaultMCLConfig, MCL };
+  return { kPi, MT19937, Normal, canonical, uniformInt, odomStep, defaultMCLConfig, MCL, junkProbability, TRUST };
 })();
 if (typeof module !== "undefined") module.exports = loc;

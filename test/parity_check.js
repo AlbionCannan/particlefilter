@@ -22,13 +22,17 @@ const TOL = 1e-9;  // inches
 { const sensors = [{ fwd: 0, left: 6.5, angle: loc.kPi / 2 }, { fwd: 0, left: -6.5, angle: -loc.kPi / 2 },
                    { fwd: -7, left: 0, angle: loc.kPi }];
   const seed = process.argv[3] ? Number(process.argv[3]) : 2024;
-  const m = new loc.MCL(loc.defaultMCLConfig(), sensors, seed);
+  const cfg = loc.defaultMCLConfig();
+  cfg.useLearnedTrust = !!T.learned;   // trace says which rule set the C++ used
+  const m = new loc.MCL(cfg, sensors, seed);
+  let maxJp = 0;
   const ck = () => m.particles.reduce((c, p) => c + p.x * 1.0001 + p.y * 2.0003 + p.w * 1000.0 + (p.scored ? 0.5 : 0), 0);
   let maxEst = 0, maxCk = 0, firstDiff = -1, recov = 0, decisionMismatch = 0, resamples = 0;
   T.ops.forEach((o, i) => {
     if (o.op === "init") m.init(o.x, o.y, o.s);
     else if (o.op === "predict") m.predict(o.dx, o.dy);
     else { m.update(o.r.map(([v, d]) => ({ valid: !!v, dist: d })), o.th);
+           if (o.jp) o.jp.forEach((v, k) => { maxJp = Math.max(maxJp, Math.abs(v - m.lastJunkProb[k])); });
            const inj = m.particles.some(p => !p.scored); recov += inj;
            const rs = m.particles.every(p => p.w === 1.0 / m.particles.length);
            resamples += rs;
@@ -43,5 +47,6 @@ const TOL = 1e-9;  // inches
     `max particle-checksum diff ${maxCk.toExponential(1)}` +
     (firstDiff >= 0 ? `, first diff beyond tolerance at op ${firstDiff} (${T.ops[firstDiff].op})` : ""));
   report(decisionMismatch === 0, `resample/recovery decisions: ${decisionMismatch} mismatches (${resamples} resamples)`);
+  report(maxJp < 1e-9, `trust model (${T.learned ? "learned mode" : "hand-rule mode"}): junk probabilities match, max diff ${maxJp.toExponential(1)}`);
   report(recov === T.recoveries && recov > 0, `recovery fired ${recov} times in JS vs ${T.recoveries} in C++`); }
 process.exit(fails);

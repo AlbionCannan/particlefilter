@@ -132,6 +132,14 @@ const simCore = ((loc) => {
     gauss() { return this.n01.sample(this.rng); }
     uni() { return loc.canonical(this.rng); }
 
+    // Distance from a point along a ray to the nearest wall, ignoring game objects.
+    wallRay(ox, oy, a) {
+      const c = Math.cos(a), s = Math.sin(a), W = this.locCfg.mcl.fieldHalf;
+      let t = 1e9;
+      if (c > 1e-9) t = Math.min(t, (W - ox) / c); else if (c < -1e-9) t = Math.min(t, (-W - ox) / c);
+      if (s > 1e-9) t = Math.min(t, (W - oy) / s); else if (s < -1e-9) t = Math.min(t, (-W - oy) / s);
+      return Math.max(0, t);
+    }
     // Distance from a point along a ray to the first wall OR game object.
     trueRay(ox, oy, a) {
       const c = Math.cos(a), s = Math.sin(a), W = this.locCfg.mcl.fieldHalf;
@@ -183,7 +191,8 @@ const simCore = ((loc) => {
         if (this.uni() < W.garbageProb) { meas = this.uni() * d; garbage = true; }
         const mm = Math.round(meas * 25.4);
         this.dist[i].mm = (mm < 20 || mm > 2000) ? 9999 : mm;
-        this.rays[i] = { sx, sy, a, d, meas, inRange: this.dist[i].mm !== 9999, garbage };
+        const blocked = d < this.wallRay(sx, sy, a) - 0.5;   // beam hit a game object, not the wall
+        this.rays[i] = { sx, sy, a, d, meas, inRange: this.dist[i].mm !== 9999, garbage, blocked };
       });
 
       this.localizer.loopOnce();

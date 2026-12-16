@@ -1,0 +1,22 @@
+{
+ "trial": 18,
+ "params": {
+  "sensorSigmaFrac": 0.0343,
+  "outlierProb": 0.0992,
+  "recoveryMaxResidual": 11.3838,
+  "recoveryCount": 2,
+  "recoveryCountShort": 4,
+  "recoverySpread": 6.5927
+ },
+ "summary": {
+  "mean": 1.0273686180099246,
+  "p95": 4.272335297057282,
+  "p99": 8.63787306369351,
+  "max": 17.982269152743903,
+  "recoverMedianMs": 370,
+  "recoverP90Ms": 1570,
+  "unrecovered3s": 0.056818181818181816,
+  "falseRecPerMin": 0.125
+ },
+ "score": 3.1635362665385656
+}

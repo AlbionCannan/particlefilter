@@ -1,0 +1,21 @@
+{
+ "trial": 10,
+ "params": {
+  "sensorSigmaFrac": 0.0248,
+  "trustMin": 0.0142,
+  "learnedGenuineBelow": 0.6007,
+  "learnedRecoveryCount": 1,
+  "recoverySpread": 12.4454
+ },
+ "summary": {
+  "mean": 0.8900366594890992,
+  "p95": 2.582410011275815,
+  "p99": 12.960132683239696,
+  "max": 20.29872831227829,
+  "recoverMedianMs": 130,
+  "recoverP90Ms": 1080,
+  "unrecovered3s": 0.011363636363636364,
+  "falseRecPerMin": 21.6875
+ },
+ "score": 2.181241665127007
+}

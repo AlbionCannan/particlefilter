@@ -102,7 +102,7 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
   <div class="head">
     <header>
       <h1>Particle filter simulator</h1>
-      <p class="lede">Your <code>mcl.hpp</code> and <code>odometry.hpp</code>, ported to JavaScript and checked against the C++, driving a virtual robot on a VEX field.</p>
+      <p class="lede">Your <code>mcl.hpp</code> and <code>odometry.hpp</code>, ported to JavaScript and checked against the C++, with a learned model that decides which sensor readings to trust.</p>
     </header>
 
     <div class="readouts" aria-live="polite">
@@ -118,6 +118,7 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
       <span><i style="background:var(--odom)"></i>Odometry only</span>
       <span><i style="background:var(--particle);height:6px;width:6px;border-radius:50%"></i>Particles</span>
       <span><i style="background:var(--ray)"></i>Sensor beams</span>
+      <span><i style="background:repeating-linear-gradient(90deg,var(--ray) 0 4px,transparent 4px 7px)"></i>Beam the learned model distrusts</span>
     </div>
   </div>
 
@@ -160,13 +161,21 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
 
     <section>
       <h2>Filter</h2>
+      <div class="row" style="margin-bottom:6px">
+        <select id="rules" aria-label="How the filter decides which readings to trust">
+          <option value="learned" selected>Learned trust model (tuned)</option>
+          <option value="hand">Hand-written rules (tuned)</option>
+          <option value="defaults">Hand-written rules (original settings)</option>
+        </select>
+      </div>
+      <p class="hint">Switch while it drives to compare them on the same run. Settings come from the same tuning for both, in <code>ml/tuned_*.json</code>.</p>
       <div class="row" style="flex-direction:column;align-items:flex-start;gap:6px">
         <label class="check"><input type="checkbox" id="correction" checked> Use distance sensors (off is like holding B)</label>
         <label class="check"><input type="checkbox" id="showParticles" checked> Show particles</label>
         <label class="check"><input type="checkbox" id="showRays" checked> Show sensor beams</label>
       </div>
       <div class="slider"><label for="nparts">Particles</label><output id="npartsOut"></output><input id="nparts" type="range" min="50" max="1000" step="50" value="250"></div>
-      <div class="slider"><label for="sigma">Sensor noise the filter assumes</label><output id="sigmaOut"></output><input id="sigma" type="range" min="1" max="15" step="1" value="5"></div>
+      <div class="slider"><label for="sigma">Sensor noise the filter assumes</label><output id="sigmaOut"></output><input id="sigma" type="range" min="1" max="15" step="0.1" value="5"></div>
       <div class="row" style="margin-top:12px"><button id="setPose">Tell it the true position (button A)</button></div>
     </section>
 
@@ -184,6 +193,8 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
   </div>
 </div>
 
+<script>/*__TRUST_MODEL__*/</script>
+<script>/*__PRESETS__*/</script>
 <script>/*__MCL_PORT__*/</script>
 <script>/*__SIM_CORE__*/</script>
 <script>
@@ -195,7 +206,10 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
   const square = [{ x: 36, y: -36 }, { x: 36, y: 36 }, { x: -36, y: 36 }, { x: -36, y: -36 }];
 
   // ---------- State ----------
-  const settings = { junk: 5, scale: 3, drift: 0, nparts: 250, sigma: 5, sensors: [true, true, true] };
+  const settings = { junk: 5, scale: 3, drift: 0, nparts: 250, sigma: 5, sensors: [true, true, true], rules: "learned" };
+  // Rule-set presets come from ml/tuned_*.json via sim/presets.js; "defaults" is MCLConfig as shipped.
+  const presetFor = (r) => r === "learned" ? MCL_PRESETS.learned : r === "hand" ? MCL_PRESETS.hand : { useLearnedTrust: false };
+  settings.sigma = 100 * (presetFor(settings.rules).sensorSigmaFrac ?? 0.05);   // exact; only the display is rounded
   let world, seed = 1, wp = 0, auto = false, steer = "filter", playing = true, speed = 1, acc = 0, lastT = null;
   let trails = { truth: [], est: [], odom: [] }, hist = [], lastRec = 0, recoveryTimes = [], statusMsg = "", statusUntil = 0;
   const keys = { w: false, s: false, a: false, d: false };
@@ -204,7 +218,7 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
     const old = world;
     world = new simCore.World(
       { garbageProb: settings.junk / 100, wheelScaleError: settings.scale / 100, imuDriftDegPerMin: settings.drift },
-      { numParticles: settings.nparts, sensorSigmaFrac: settings.sigma / 100 }, seed);
+      { ...presetFor(settings.rules), numParticles: settings.nparts, sensorSigmaFrac: settings.sigma / 100 }, seed);
     world.sensorsEnabled = settings.sensors.slice();
     if (keep && old) {
       world.truth = { ...old.truth };
@@ -311,11 +325,14 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
 
     // sensor beams from the TRUE robot
     if ($("showRays").checked) {
+      const M = world.localizer.mcl, jp = [];   // junk probability per world sensor (learned mode only)
+      if (M.cfg.useLearnedTrust) world.sensorMap.forEach((wi, k) => { jp[wi] = M.lastJunkProb[k]; });
       world.rays.forEach((r, i) => {
         if (!r || !world.sensorsEnabled[i]) return;
         const len = r.inRange ? r.d : Math.min(r.d, world.locCfg.mcl.maxRange);
         ctx.save(); ctx.strokeStyle = C.ray; ctx.lineWidth = 1.5 * dpr; ctx.globalAlpha = r.inRange ? 0.9 : 0.35;
-        ctx.setLineDash(r.inRange ? [] : [2 * dpr, 4 * dpr]);
+        const distrusted = r.inRange && jp[i] > 0.5;
+        ctx.setLineDash(!r.inRange ? [2 * dpr, 4 * dpr] : distrusted ? [7 * dpr, 5 * dpr] : []);
         ctx.beginPath(); ctx.moveTo(P.X(r.sx), P.Y(r.sy));
         ctx.lineTo(P.X(r.sx + len * Math.cos(r.a)), P.Y(r.sy + len * Math.sin(r.a))); ctx.stroke();
         if (r.inRange) {   // where the reading says the wall is
@@ -368,14 +385,22 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
   }
 
   function updateReadouts() {
-    const e = world.errors(), M = world.localizer.mcl;
+    const e = world.errors(), M = world.localizer.mcl;  // M also used by the status line
     $("errMcl").textContent = e.mcl.toFixed(1);
     $("errOdom").textContent = e.odom.toFixed(1);
     $("neff").textContent = M.nEff ? Math.round(M.nEff) : M.particles.length;
     const s = $("status");
     if (performance.now() < statusUntil) s.textContent = statusMsg;
     else if (!$("correction").checked) s.textContent = "Distance sensors are off, so the filter is running on odometry alone.";
-    else s.textContent = `Recoveries so far: ${world.localizer.stats.recoveries}`;
+    else {
+      let msg = `Recoveries so far: ${world.localizer.stats.recoveries}.`;
+      if (M.cfg.useLearnedTrust) {
+        const names = [];
+        world.sensorMap.forEach((wi, k) => { if (M.lastJunkProb[k] > 0.5) names.push(world.w.sensorMounts[wi].name.toLowerCase()); });
+        msg += names.length ? ` The model is ignoring the ${names.join(" and ")} sensor right now.` : " The model trusts every reading right now.";
+      }
+      s.textContent = msg;
+    }
   }
 
   // ---------- Main loop ----------
@@ -453,7 +478,18 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
   slider("junk", v => `${v}%`, v => { settings.junk = v; world.w.garbageProb = v / 100; });
   slider("scale", v => `${v}%`, v => { settings.scale = v; world.w.wheelScaleError = v / 100; });
   slider("drift", v => `${v}° per minute`, v => { settings.drift = v; world.w.imuDriftDegPerMin = v; });
-  slider("sigma", v => `${v}% of distance`, v => { settings.sigma = v; world.localizer.mcl.cfg.sensorSigmaFrac = v / 100; });
+  slider("sigma", v => `${v.toFixed(1)}% of distance`, v => { settings.sigma = v; world.localizer.mcl.cfg.sensorSigmaFrac = v / 100; });
+  $("sigma").value = settings.sigma; $("sigmaOut").textContent = `${settings.sigma.toFixed(1)}% of distance`;
+  $("rules").onchange = (e) => {   // switch rule sets live, on the same run
+    settings.rules = e.target.value;
+    const preset = presetFor(settings.rules);
+    settings.sigma = 100 * (preset.sensorSigmaFrac ?? 0.05);
+    $("sigma").value = settings.sigma; $("sigmaOut").textContent = `${settings.sigma.toFixed(1)}% of distance`;
+    Object.assign(world.localizer.mcl.cfg, loc.defaultMCLConfig(), preset,
+      { numParticles: settings.nparts, sensorSigmaFrac: settings.sigma / 100 });
+    flash(settings.rules === "learned" ? "Now using the learned trust model." :
+          settings.rules === "hand" ? "Now using the hand-written rules with tuned settings." : "Now using the hand-written rules with their original settings.");
+  };
   slider("nparts", v => `${v}`, v => { settings.nparts = v; makeWorld(true); });
 
   const toggles = $("sensorToggles");

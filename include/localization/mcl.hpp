@@ -5,10 +5,13 @@
 // Heading is NOT filtered (it comes from the IMU); particles carry (x, y).
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <random>
 #include <vector>
+
+#include "localization/trust_model.hpp"
 
 namespace loc {
 
@@ -59,12 +62,29 @@ struct MCLConfig {
   int recoveryCountShort = 6;     // consecutive too-SHORT disagreements (~180 ms)
   double recoveryFrac = 0.5;      // fraction of particles to replace
   double recoverySpread = 8.0;    // in, std dev of injected particles
+
+  // ---- Learned reading-trust model (trained by ml/train.py) ----
+  // When true, a small logistic-regression model estimates, for EACH reading,
+  // the probability that it is junk or blocked by an object. That probability
+  // replaces the fixed outlierProb in the sensor model, and replaces the
+  // hand-written long/short streak rules above for deciding when to recover.
+  // When false, the filter behaves exactly as it did before (hand-written rules).
+  bool useLearnedTrust = false;
+  double trustMin = 0.02;           // clamp on the per-reading junk probability...
+  double trustMax = 0.98;           // ...so no single reading is fully trusted or ignored
+  double learnedGenuineBelow = 0.3; // a disagreement with junk probability below this is believed
+  int learnedRecoveryCount = 3;     // believed disagreements in a row before recovery
 };
 
 class MCL {
  public:
   MCL(const MCLConfig& cfg, std::vector<DistanceSensorConfig> sensors, std::uint32_t seed = 12345)
-      : cfg_(cfg), sensors_(std::move(sensors)), longCnt_(sensors_.size(), 0), shortCnt_(sensors_.size(), 0), rng_(seed) {}
+      : cfg_(cfg), sensors_(std::move(sensors)), longCnt_(sensors_.size(), 0), shortCnt_(sensors_.size(), 0), rng_(seed) {
+    streak_.assign(sensors_.size(), 0);
+    learnedCnt_.assign(sensors_.size(), 0);
+    prevRes_.assign(sensors_.size(), 0.0);
+    lastJunkProb_.assign(sensors_.size(), -1.0);
+  }
 
   void init(double x, double y, double spread) {
     std::normal_distribution<double> n(0.0, spread);
@@ -74,11 +94,17 @@ class MCL {
     computeEstimate();
     std::fill(longCnt_.begin(), longCnt_.end(), 0);
     std::fill(shortCnt_.begin(), shortCnt_.end(), 0);
+    std::fill(streak_.begin(), streak_.end(), 0);
+    std::fill(learnedCnt_.begin(), learnedCnt_.end(), 0);
+    std::fill(prevRes_.begin(), prevRes_.end(), 0.0);
+    std::fill(lastJunkProb_.begin(), lastJunkProb_.end(), -1.0);
+    moved_ = 0.0;
   }
 
   // Field-frame displacement since the last call.
   void predict(double dx, double dy) {
     const double dist = std::hypot(dx, dy);
+    moved_ += dist;  // feature for the trust model: distance moved since the last update
     if (dist < 1e-4) return;
     std::normal_distribution<double> n(0.0, cfg_.transNoiseFrac * dist + cfg_.transNoiseMin);
     for (auto& p : particles_) { p.x = clamp(p.x + dx + n(rng_)); p.y = clamp(p.y + dy + n(rng_)); }
@@ -100,12 +126,47 @@ class MCL {
     }
     if (geo_.empty()) return false;
 
-    // Persistent-disagreement check, evaluated at the current estimate.
+    // Per-reading evidence, evaluated at the current estimate.
+    int nDisagree = 0;
+    for (auto& g : geo_) {
+      g.expected = raycast(estX_ + g.ox, estY_ + g.oy, g.c, g.s);
+      g.res = g.meas - g.expected;
+      g.tol = std::max(cfg_.recoveryResidual, 3.0 * sigmaFor(g.expected));
+      g.disagree = std::fabs(g.res) > g.tol;
+      nDisagree += g.disagree ? 1 : 0;
+    }
+    // Trust model: junk probability for every valid reading. Computed in both
+    // modes so its per-sensor history stays current if the mode is switched.
+    const double moved = std::min(moved_, 2.0) / 2.0;
+    moved_ = 0.0;
+    std::fill(lastJunkProb_.begin(), lastJunkProb_.end(), -1.0);
+    for (auto& g : geo_) {
+      int& streak = streak_[g.idx];
+      streak = g.disagree ? streak + 1 : 0;
+      const double others = geo_.size() > 1
+          ? static_cast<double>(nDisagree - (g.disagree ? 1 : 0)) / static_cast<double>(geo_.size() - 1)
+          : 0.0;
+      const double jump = std::fabs(g.res - prevRes_[g.idx]);
+      prevRes_[g.idx] = g.res;
+      g.junkProb = trust::junkProbability(trustFeatures(g, streak, jump, others, moved));
+      lastJunkProb_[g.idx] = g.junkProb;
+    }
+
+    // Decide whether the pose itself is wrong and needs recovery.
     bool recover = false;
     for (const auto& g : geo_) {
-      const double expected = raycast(estX_ + g.ox, estY_ + g.oy, g.c, g.s);
-      const double tol = std::max(cfg_.recoveryResidual, 3.0 * sigmaFor(expected));
-      const double residual = std::fabs(g.meas - expected);
+      if (cfg_.useLearnedTrust) {
+        // Learned rule: a disagreement the model believes (low junk probability)
+        // counts as evidence; enough in a row from one sensor triggers recovery.
+        int& c = learnedCnt_[g.idx];
+        c = (g.disagree && g.junkProb < cfg_.learnedGenuineBelow) ? c + 1 : 0;
+        if (c >= cfg_.learnedRecoveryCount) { recover = true; c = 0; }
+        continue;
+      }
+      // Hand-written rules (default).
+      const double expected = g.expected;
+      const double tol = g.tol;
+      const double residual = std::fabs(g.res);
       const bool plausible = expected <= cfg_.maxRange && residual <= cfg_.recoveryMaxResidual;
       // Separate streaks for too-long and too-short readings, so one stray short
       // reading (junk, a passing ball) doesn't erase real too-long evidence.
@@ -127,10 +188,14 @@ class MCL {
       }
     }
 
+    // Chance each reading is junk: learned per reading, or the fixed setting.
+    for (auto& g : geo_)
+      g.outlier = cfg_.useLearnedTrust ? std::clamp(g.junkProb, cfg_.trustMin, cfg_.trustMax) : cfg_.outlierProb;
+
     double sum = 0.0;
     for (auto& p : particles_) {
       double like = 1.0;
-      for (const auto& g : geo_) like *= likelihood(g.meas, raycast(p.x + g.ox, p.y + g.oy, g.c, g.s));
+      for (const auto& g : geo_) like *= likelihood(g.meas, raycast(p.x + g.ox, p.y + g.oy, g.c, g.s), g.outlier);
       p.w *= like;
       p.scored = true;
       sum += p.w;
@@ -164,6 +229,9 @@ class MCL {
   Pose estimate(double theta) const { return {estX_, estY_, theta}; }
   const std::vector<Particle>& particles() const { return particles_; }
   const MCLConfig& config() const { return cfg_; }
+  MCLConfig& config() { return cfg_; }  // e.g. to switch useLearnedTrust at runtime
+  // Junk probability the trust model gave each sensor's latest reading (-1 if none).
+  const std::vector<double>& junkProbabilities() const { return lastJunkProb_; }
 
   // Distance from (ox, oy) along direction (c, s) to the field perimeter.
   double raycast(double ox, double oy, double c, double s) const {
@@ -177,17 +245,38 @@ class MCL {
   }
 
  private:
-  struct Geo { double ox, oy, c, s, meas; size_t idx; };
+  struct Geo {
+    double ox, oy, c, s, meas;
+    size_t idx;
+    double expected = 0, res = 0, tol = 0, junkProb = 0, outlier = 0;
+    bool disagree = false;
+  };
+
+  // Inputs to the trust model for one reading. All scaled to roughly 0..1 (or
+  // -1..1) and computed from the filter's own state, so the same function runs
+  // identically on the robot, in the simulator, and when building training data.
+  std::array<double, trust::kNumFeatures> trustFeatures(const Geo& g, int streak, double jump,
+                                                        double others, double moved) const {
+    const double z = std::clamp(g.res / sigmaFor(g.expected), -10.0, 10.0) / 10.0;  // signed, in noise units
+    const double absRes = std::min(std::fabs(g.res), 24.0) / 24.0;                  // size of disagreement
+    const double inRange = g.expected <= cfg_.maxRange ? 1.0 : 0.0;                 // wall should be visible
+    const double wallDist = std::min(g.expected, 100.0) / 100.0;                    // distance to that wall
+    const double streakN = std::min(streak, 10) / 10.0;                             // disagreements in a row
+    const double jumpN = std::min(jump, 24.0) / 24.0;                               // change since last reading
+    const double shortFlag = g.res < 0 ? 1.0 : 0.0;                                 // reading shorter than wall
+    return {z, absRes, inRange, wallDist, streakN, jumpN, others, moved,
+            shortFlag * absRes, shortFlag * streakN};
+  }
 
   double sigmaFor(double expected) const {
     return std::max(cfg_.sensorSigmaMin, cfg_.sensorSigmaFrac * expected);
   }
 
-  double likelihood(double measured, double expected) const {
+  double likelihood(double measured, double expected, double outlier) const {
     const double sigma = sigmaFor(expected);
     const double z = (measured - expected) / sigma;
     const double gauss = std::exp(-0.5 * z * z) / (sigma * std::sqrt(2.0 * kPi));
-    return (1.0 - cfg_.outlierProb) * gauss + cfg_.outlierProb / cfg_.maxRange;
+    return (1.0 - outlier) * gauss + outlier / cfg_.maxRange;
   }
 
   void resample() {  // low-variance (systematic) resampling
@@ -224,7 +313,10 @@ class MCL {
 
   MCLConfig cfg_;
   std::vector<DistanceSensorConfig> sensors_;
-  std::vector<int> longCnt_, shortCnt_;  // per-sensor disagreement streaks
+  std::vector<int> longCnt_, shortCnt_;  // per-sensor disagreement streaks (hand rules)
+  std::vector<int> streak_, learnedCnt_;  // trust-model history and learned recovery streak
+  std::vector<double> prevRes_, lastJunkProb_;
+  double moved_ = 0.0;
   std::vector<Particle> particles_, out_;
   std::vector<Geo> geo_;
   std::mt19937 rng_;

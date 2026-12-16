@@ -1,9 +1,10 @@
 // Records the REAL C++ filter's outputs so test/parity_check.js can confirm the
 // browser simulator's JavaScript port computes identical numbers.
 //   g++ -std=c++20 -O2 -I include test/parity_trace.cpp -o parity_trace
-//   ./parity_trace [seed] > trace.json && node test/parity_check.js trace.json [seed]
+//   ./parity_trace [seed] [learned] > trace.json && node test/parity_check.js trace.json [seed]
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <random>
 
 #include "localization/mcl.hpp"
@@ -18,6 +19,7 @@ static double checksum(const MCL& m) {  // detects any particle-level difference
 
 int main(int argc, char** argv) {
   const unsigned seed = argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 2024;
+  const bool learned = argc > 2 && std::string(argv[2]) == "learned";  // test the trust-model path
   std::printf("{\n");
   // 1. Raw generator output.
   {
@@ -42,6 +44,7 @@ int main(int argc, char** argv) {
   }
   // 3. Full filter run: square with drift, garbage readings, two shoves.
   MCLConfig cfg;
+  cfg.useLearnedTrust = learned;
   std::vector<DistanceSensorConfig> sensors = {
       {0.0, 6.5, kPi / 2}, {0.0, -6.5, -kPi / 2}, {-7.0, 0.0, kPi}};
   MCL mcl(cfg, sensors, seed);
@@ -84,10 +87,13 @@ int main(int argc, char** argv) {
         for (auto& p : mcl.particles()) if (p.w != 1.0 / mcl.particles().size()) { resampled = false; break; }
         std::printf(",\n{\"op\":\"update\",\"rs\":%d,\"inj\":%d,\"th\":%.17g,\"r\":[", resampled ? 1 : 0, injected ? 1 : 0, th);
         for (size_t i = 0; i < r.size(); ++i) std::printf("%s[%d,%.17g]", i ? "," : "", r[i].valid ? 1 : 0, r[i].dist);
+        std::printf("],\"jp\":[");
+        const auto& jp = mcl.junkProbabilities();
+        for (size_t i = 0; i < jp.size(); ++i) std::printf("%s%.17g", i ? "," : "", jp[i]);
         std::printf("],\"est\":[%.17g,%.17g],\"ck\":%.17g}", mcl.estimate(0).x, mcl.estimate(0).y, checksum(mcl));
       }
     }
   }
-  std::printf("\n],\n\"recoveries\":%d\n}\n", recoveries);
+  std::printf("\n],\n\"recoveries\":%d,\n\"learned\":%d\n}\n", recoveries, learned ? 1 : 0);
   return 0;
 }

@@ -2,7 +2,8 @@
 import pathlib
 here = pathlib.Path(__file__).parent
 html = (here / "index_template.html").read_text()
-for marker, name in [("/*__MCL_PORT__*/", "mcl_port.js"), ("/*__SIM_CORE__*/", "sim_core.js")]:
+for marker, name in [("/*__TRUST_MODEL__*/", "trust_model.js"), ("/*__PRESETS__*/", "presets.js"),
+                     ("/*__MCL_PORT__*/", "mcl_port.js"), ("/*__SIM_CORE__*/", "sim_core.js")]:
     src = (here / name).read_text()
     assert "</script" not in src
     assert marker in html
