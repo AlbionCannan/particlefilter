@@ -149,6 +149,14 @@ kbd { font-family: inherit; font-size: 12.5px; border: 1px solid var(--rule); bo
         <button id="clearObj">Clear objects</button>
       </div>
       <p class="hint" style="margin-top:8px">A slip moves the robot without the wheels noticing, like a bounce in a collision.</p>
+      <div class="slider"><label for="slipSize">Slip size</label><output id="slipSizeOut"></output><input id="slipSize" type="range" min="4" max="16" step="1" value="8"></div>
+      <div class="row" style="margin-top:8px">
+        <select id="slipDir" aria-label="Slip direction">
+          <option value="random" selected>Slip in a random direction</option>
+          <option value="side">Slip sideways (robot's left or right)</option>
+        </select>
+      </div>
+      <p class="hint" style="margin-top:8px">Try 14 inches sideways with each rule set. The tuned hand rules ignore any disagreement over 11.4 inches as a probable game object, so they usually stay lost; the learned model usually recovers.</p>
       <div class="slider"><label for="junk">Junk sensor readings</label><output id="junkOut"></output><input id="junk" type="range" min="0" max="30" step="1" value="5"></div>
     </section>
 
@@ -992,10 +1000,15 @@ if (typeof module !== "undefined") module.exports = simCore;
   $("steer").onchange = (e) => { steer = e.target.value;
     flash(steer === "odom" ? "Now the robot drives by odometry alone. Watch the true robot drift off the square." : "Now the robot drives by the filter's estimate."); };
 
+  let slipSize = 8;
+  slider("slipSize", v => `${v} in`, v => { slipSize = v; $("slip").textContent = `Slip ${v} inches`; });
   $("slip").onclick = () => {
-    const a = Math.random() * 2 * Math.PI;
-    world.slip(8 * Math.cos(a), 8 * Math.sin(a));
-    flash("Slipped 8 inches. Odometry didn't notice; the filter has to work it out from the walls.");
+    // Sideways = perpendicular to the robot's heading, where the left/right sensors can see it.
+    const a = $("slipDir").value === "side"
+      ? world.truth.theta + (Math.random() < 0.5 ? 1 : -1) * Math.PI / 2
+      : Math.random() * 2 * Math.PI;
+    world.slip(slipSize * Math.cos(a), slipSize * Math.sin(a));
+    flash(`Slipped ${slipSize} inches. Odometry didn't notice; the filter has to work it out from the walls.`);
   };
   $("scatter").onclick = () => {
     world.objects = [];
